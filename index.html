@@ -1373,7 +1373,7 @@ function voiceMakeupGain(buf){
  /* Linkwitz-Riley 4th-order filter (two cascaded Butterworth biquads). LP + HP sum flat, with no notch at the crossover. */
  function lr4(c,type,f){
    const a=c.createBiquadFilter(),b=c.createBiquadFilter();
-   a.type=b.type=type;a.frequency.value=b.frequency.value=f;a.Q.value=b.Q.value=Math.SQRT1_2;a.connect(b);
+   a.type=b.type=type;a.frequency.value=b.frequency.value=f;a.Q.value=b.Q.value=20*Math.log10(Math.SQRT1_2);a.connect(b); /* lowpass/highpass Q is read in dB */
    return {input:a,output:b};
  }
  async function processVoice(tk,profile){
@@ -1397,9 +1397,13 @@ function voiceMakeupGain(buf){
           const lowBand=lr4(offline,'lowpass',5200),highBand=lr4(offline,'highpass',5200);
           const deess=offline.createDynamicsCompressor();deess.threshold.value=profile==='broadcast'?-36:-30;deess.knee.value=6;deess.ratio.value=profile==='broadcast'?5:3;deess.attack.value=.002;deess.release.value=.09;
           const merge=offline.createGain();merge.gain.value=1;
+          // Compressors add automatic make-up gain; cancel it so the de-esser only ever turns highs down.
+          const trim=offline.createGain();trim.gain.value=Math.pow(10,.6*(deess.threshold.value-deess.threshold.value/deess.ratio.value)/20);
+          // Unity compressor on the low band: same look-ahead delay as the de-esser, so the bands stay aligned.
+          const align=offline.createDynamicsCompressor();align.threshold.value=0;align.knee.value=0;align.ratio.value=1;
           node.connect(hp);hp.connect(low);low.connect(mid);mid.connect(comp);
-          comp.connect(lowBand.input);lowBand.output.connect(merge);
-          comp.connect(highBand.input);highBand.output.connect(deess);deess.connect(merge);
+          comp.connect(lowBand.input);lowBand.output.connect(align);align.connect(merge);
+          comp.connect(highBand.input);highBand.output.connect(deess);deess.connect(trim);trim.connect(merge);
           merge.connect(offline.destination);
          node.start();source=await offline.startRendering();
        }
