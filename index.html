@@ -1130,7 +1130,10 @@ function splitScript(t){
   const parts = /\n\s*\n/.test(t) ? t.split(/\n\s*\n+/) : t.split(/\n+/);
   return parts.map(s=>s.replace(/\s*\n\s*/g,' ').replace(/[ \t]+/g,' ').trim()).filter(Boolean);
 }
+const scriptLocked=()=>S.rec!=='idle'||S.finishing;
+const LOCK_MSG='Stop the recording first, then change the script.';
 function applyScript(force){
+  if(scriptLocked()){ scriptMsg(LOCK_MSG); return false; }
   const texts=splitScript($('#scriptTa').value);
   S.scriptText=$('#scriptTa').value;
   const pool=S.paras.slice(), next=[];
@@ -1138,7 +1141,7 @@ function applyScript(force){
     const i=pool.findIndex(p=>p.text===tx);
     if(i>=0) next.push(pool.splice(i,1)[0]); else next.push({id:uid(),text:tx,takes:[],active:-1});
   }
-  const lost=pool.reduce((n,p)=>n+p.takes.length,0);
+  const lost=pool.reduce((n,p)=>n+p.takes.length+(p.broken?p.broken.length:0),0);
   if(lost && !force){ S.pendingDiscard=lost; scriptMsg(`${lost} recorded take${lost>1?'s belong':' belongs'} to lines you changed or removed. Press the button again to discard them.`); updateApplyBtn(); return; }
   S.pendingDiscard=0; updateApplyBtn();
   stopAll();
@@ -1223,7 +1226,7 @@ async function importFile(file){
   try{
     const text=await fileToText(file);
     $('#scriptTa').value=text;
-    applyScript(false);
+    if(applyScript(false)===false) return;
     if(!S.pendingDiscard) scriptMsg(`Imported ${S.paras.length} lines from ${file.name}. Check where paragraphs were split and edit if needed.`);
   }catch(e){ scriptMsg(e.message||'Could not read that file.'); }
 }
@@ -1441,12 +1444,25 @@ function orderedClips(){
     for(const seg of partsOf(tk)) if(seg.b-seg.a>=0.005)
       entries.push({i,tk,segId:seg.id,a:seg.a,d:seg.b-seg.a});
   });
-  const keys=entries.map(clipKey), keySet=new Set(keys), seen=new Set(), unique=[];
-  for(const key of S.timelineOrder) if(keySet.has(key)&&!seen.has(key)){ seen.add(key); unique.push(key); }
-  for(const key of keys) if(!seen.has(key)){ seen.add(key); unique.push(key); }
-  S.timelineOrder=unique;
+  /* A line keeps its place on the timeline when it is re-recorded, switched to
+     another take or restored. New lines go after the last clip of an earlier line. */
   const byKey=new Map(entries.map(k=>[clipKey(k),k]));
-  return unique.map(key=>byKey.get(key)).filter(Boolean);
+  const lineOf=key=>key.split(':')[0];
+  const keptLines=new Set(S.timelineOrder.filter(key=>byKey.has(key)).map(lineOf));
+  const order=[], placed=new Set();
+  const add=key=>{ if(!placed.has(key)){ placed.add(key); order.push(key); } };
+  for(const key of S.timelineOrder){
+    if(byKey.has(key)) add(key);
+    else if(!keptLines.has(lineOf(key)))
+      for(const k of entries) if(S.paras[k.i].id===lineOf(key)) add(clipKey(k));
+  }
+  for(const k of entries){
+    const key=clipKey(k); if(placed.has(key)) continue;
+    let at=0; order.forEach((o,n)=>{ if(byKey.get(o).i<=k.i) at=n+1; });
+    order.splice(at,0,key); placed.add(key);
+  }
+  S.timelineOrder=order;
+  return order.map(key=>byKey.get(key));
 }
 /* Two pieces of the same take that were split apart are "contiguous": they must play back-to-back
    with no overlap and no fade, otherwise a split would delete audio and dip the level. */
@@ -2130,7 +2146,7 @@ let saveT=null;
 function save(){
   clearTimeout(saveT);
   saveT=setTimeout(()=>{
-    const data={cur:S.cur,set:S.set,deviceId:S.deviceId,timelineOrder:S.timelineOrder,paras:S.paras.map(p=>({id:p.id,text:p.text,active:p.active,takes:p.takes.map(t=>({id:t.id,blob:t.blob,gain:t.gain||1,clipGain:t.clipGain||0,words:t.words||null,parts:t.parts||null}))}))};
+    const data={cur:S.cur,set:S.set,deviceId:S.deviceId,timelineOrder:S.timelineOrder,paras:S.paras.map(p=>({id:p.id,text:p.text,active:p.active,takes:p.takes.map(t=>({id:t.id,blob:t.blob,gain:t.gain||1,clipGain:t.clipGain||0,words:t.words||null,parts:t.parts||null})).concat(p.broken||[])}))};
     idbSet('project',data).catch(()=>setErr('Could not save your project in this browser (storage may be full or blocked). Export your audio to avoid losing work.','warn'));
   },500);
 }
@@ -2140,9 +2156,11 @@ async function restore(){
    S.timelineOrder=Array.isArray(d.timelineOrder)?d.timelineOrder:[];
   Object.assign(S.set,d.set||{}); if(typeof S.set.noise!=='boolean') S.set.noise=true; if(typeof S.set.lang!=='string') S.set.lang=''; if(!['gentle','strong'].includes(S.set.noiseStrength))S.set.noiseStrength='gentle'; if(typeof S.set.browserNs!=='boolean')S.set.browserNs=false; if(S.set.enhanceProfile==='presence')S.set.enhanceProfile='broadcast'; S.deviceId=d.deviceId||'';
   for(const p of d.paras){
-    const np={id:p.id,text:p.text,takes:[],active:-1};
-    for(const t of p.takes||[]){ try{ const tk=await makeTake(t.blob,t.id); tk.gain=t.gain||1;tk.clipGain=t.clipGain||0; tk.words=t.words||null; if(Array.isArray(t.parts))tk.parts=t.parts; np.takes.push(tk); if(S.set.noise||S.set.enhance) await processVoice(tk,S.set.enhanceProfile); }catch(e){} }
-    np.active=np.takes.length?Math.min(Math.max(p.active,0),np.takes.length-1):-1;
+    const np={id:p.id,text:p.text,takes:[],active:-1,broken:[]};
+    const activeId=(p.takes||[])[p.active]?.id;
+    for(const t of p.takes||[]){ try{ const tk=await makeTake(t.blob,t.id); tk.gain=t.gain||1;tk.clipGain=t.clipGain||0; tk.words=t.words||null; if(Array.isArray(t.parts))tk.parts=t.parts; np.takes.push(tk); if(S.set.noise||S.set.enhance) await processVoice(tk,S.set.enhanceProfile); }catch(e){ np.broken.push(t); } }
+    const found=np.takes.findIndex(t=>t.id===activeId);
+    np.active=found>=0?found:np.takes.length-1;
     S.paras.push(np);
   }
   S.cur=Math.min(d.cur||0,Math.max(0,S.paras.length-1));
@@ -2173,6 +2191,7 @@ function wire(){
   ['dragleave','drop'].forEach(ev=>ed.addEventListener(ev,e=>{ e.preventDefault(); ed.classList.remove('drop'); }));
   ed.addEventListener('drop',e=>importFile(e.dataTransfer.files[0]));
   twoStep($('#resetBtn'),'Click again to erase all',()=>{
+    if(scriptLocked()){ scriptMsg(LOCK_MSG); return; }
     stopAll();S.undoStack=[];S.redoStack=[]; S.paras=[]; S.timelineOrder=[]; S.cur=0; S.pos=0; S.selectedSeg=null; $('#scriptTa').value=''; S.pendingDiscard=0; updateApplyBtn(); scriptMsg('Cleared.'); renderAll(); save();
   });
   $('#list').addEventListener('click',e=>{ const li=e.target.closest('.line'); if(!li||S.rec!=='idle') return; S.cur=+li.dataset.i; S.selectedSeg=null; stopAll(); renderList(); updateStage(); markClips(true); save(); });
@@ -2360,7 +2379,9 @@ function syncControls(){
   try{ if(navigator.storage&&navigator.storage.persist) navigator.storage.persist().catch(()=>{}); }catch(e){}
   if(navigator.mediaDevices&&navigator.mediaDevices.enumerateDevices) refreshDevices();
   const anyTake=S.paras.some(p=>p.takes.length);
-  setErr(anyTake?'':(SR?'Press Record (or Space) to start. Words turn teal as you say them and amber if you skip them.':'Press Record (or Space) to start. The reading check needs Chrome, Edge or Safari, so words will not be colored in this browser.'),true);
+  const failed=S.paras.reduce((n,p)=>n+(p.broken?p.broken.length:0),0);
+  if(failed) setErr(`${failed} saved take${failed>1?'s':''} could not be loaded. ${failed>1?'They are':'It is'} kept in storage but left out of playback and export. Reload to try again.`,'warn');
+  else setErr(anyTake?'':(SR?'Press Record (or Space) to start. Words turn teal as you say them and amber if you skip them.':'Press Record (or Space) to start. The reading check needs Chrome, Edge or Safari, so words will not be colored in this browser.'),true);
 })();
 })();
 </script>
